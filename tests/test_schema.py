@@ -4,7 +4,7 @@ from hatchet_mcp import schema
 def _op(synthetic_spec, op_id):
     """Helper: pull an op object out of the synthetic spec by operationId."""
     for path_item in synthetic_spec["paths"].values():
-        for method, op in path_item.items():
+        for _method, op in path_item.items():
             if isinstance(op, dict) and op.get("operationId") == op_id:
                 return op
     raise KeyError(op_id)

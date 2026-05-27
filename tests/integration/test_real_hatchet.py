@@ -4,7 +4,7 @@ Skipped by default. Run with HATCHET_INTEGRATION_TEST=1 and a valid
 HATCHET_API_TOKEN to exercise the live API.
 """
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -15,7 +15,6 @@ import hatchet_mcp
 from hatchet_mcp.auth import get_tenant_id
 from hatchet_mcp.handler import call_operation
 from hatchet_mcp.spec import index_operations, load_spec
-
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("HATCHET_INTEGRATION_TEST"),
@@ -63,7 +62,7 @@ async def test_list_workflows_against_real_hatchet(operations, curation, auth_ct
 async def test_list_runs_against_real_hatchet(operations, curation, auth_ctx, http):
     entry = next(e for e in curation if e["mcp_name"] == "list_runs")
     op_meta = operations[entry["operationId"]]
-    since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    since = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
     result = await call_operation(
         op_meta, entry, {"limit": 5, "since": since}, http, auth_ctx
     )
