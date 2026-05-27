@@ -98,7 +98,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "fastmcp>=0.2",
+    "fastmcp>=2.0,<3.0",
     "httpx>=0.27",
     "pyyaml>=6.0",
     "pyjwt>=2.8",
@@ -332,6 +332,7 @@ tools:
       List all workflows registered for the current tenant. Use this when
       the user asks what workflows are available, or to discover the name
       to use for triggering.
+    response_list_at: rows
     response_fields: [metadata.id, name, description]
 
   - operationId: v1WorkflowRunList
@@ -346,6 +347,7 @@ tools:
     defaults:
       since_hours: 24
       limit: 20
+    response_list_at: rows
     response_fields: [metadata.id, status, displayName, startedAt, finishedAt, workflowVersionId]
 
   - operationId: v1WorkflowRunGet
@@ -380,6 +382,7 @@ tools:
       if any workers are unhealthy or missing.
     derived_params:
       tenant: ${AUTH_TENANT_ID}
+    response_list_at: rows
     response_fields: [metadata.id, name, status, lastHeartbeatAt]
 
   # === WRITES (registered only when HATCHET_MCP_ALLOW_WRITES=true) ===
@@ -1244,6 +1247,44 @@ async def test_non_json_2xx_response_wrapped(auth_ctx):
             assert out["status"] == 200
             assert "non-JSON" in out["error"]
             assert "not json" in out["detail"]
+
+
+async def test_response_list_at_projects_each_row(auth_ctx):
+    op = {"operationId": "x", "parameters": []}
+    cfg = {"response_list_at": "rows", "response_fields": ["metadata.id", "name"]}
+    body = {
+        "rows": [
+            {"metadata": {"id": "a"}, "name": "alpha", "extra": "drop"},
+            {"metadata": {"id": "b"}, "name": "beta", "extra": "drop"},
+        ],
+        "pagination": {"next_page": None},
+    }
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with respx.mock(base_url="https://hatchet.test") as r:
+            r.get("/api/v1/x").respond(200, json=body)
+            out = await handler.call_operation(
+                _op_meta("get", "/api/v1/x", op), cfg, {}, http, auth_ctx,
+            )
+            assert out == {
+                "rows": [
+                    {"metadata.id": "a", "name": "alpha"},
+                    {"metadata.id": "b", "name": "beta"},
+                ]
+            }
+
+
+async def test_response_list_at_missing_returns_empty_list(auth_ctx):
+    """Defensive: if the list key isn't in the response (or isn't a list),
+    return {key: []} instead of raising — the LLM sees an empty list, not a crash."""
+    op = {"operationId": "x", "parameters": []}
+    cfg = {"response_list_at": "rows", "response_fields": ["name"]}
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with respx.mock(base_url="https://hatchet.test") as r:
+            r.get("/api/v1/x").respond(200, json={"pagination": {}})
+            out = await handler.call_operation(
+                _op_meta("get", "/api/v1/x", op), cfg, {}, http, auth_ctx,
+            )
+            assert out == {"rows": []}
 ```
 
 - [ ] **Step 3: Run tests, confirm they fail**
@@ -1324,6 +1365,12 @@ async def call_operation(
         }
 
     fields = tool_cfg.get("response_fields")
+    list_at = tool_cfg.get("response_list_at")
+    if list_at and fields:
+        rows = data.get(list_at) if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return {list_at: []}
+        return {list_at: [_project_fields(row, fields) for row in rows]}
     if fields:
         return _project_fields(data, fields)
     return data
@@ -1429,7 +1476,7 @@ def _project_fields(data: Any, fields: list[str]) -> dict:
 - [ ] **Step 5: Run tests, confirm they pass**
 
 Run: `pytest tests/test_handler.py -v`
-Expected: 11 passed.
+Expected: 13 passed.
 
 If `test_non_json_2xx_response_wrapped` fails because the detail doesn't include "not json", inspect `errors._extract_detail` — it should return the first 200 chars of the body when JSON parse fails. The test asserts `"not json" in out["detail"]` so the truncation should preserve that.
 
@@ -1581,6 +1628,71 @@ async def test_build_server_raises_on_unknown_sentinel(
                 http_client=http,
                 allow_writes=False,
             )
+
+
+async def test_build_server_raises_on_unknown_derived_param_key(
+    operations_index, auth_ctx
+):
+    """derived_params keys must match a real path/query param on the op,
+    or path substitution silently does nothing and the LLM sees garbage."""
+    bad = [{
+        "operationId": "thingList",
+        "mcp_name": "x",
+        "description": "x",
+        "derived_params": {"nonexistent_param": "${AUTH_TENANT_ID}"},
+    }]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="derived_params"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )
+
+
+async def test_build_server_raises_on_unknown_default_key(
+    operations_index, auth_ctx
+):
+    """defaults keys must match a real param or body field, or the value is
+    shown to the LLM in the schema but silently dropped at request time."""
+    bad = [{
+        "operationId": "thingList",
+        "mcp_name": "x",
+        "description": "x",
+        "defaults": {"nonexistent_field": 42},
+    }]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="defaults"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )
+
+
+async def test_build_server_raises_on_response_list_at_without_response_fields(
+    operations_index, auth_ctx
+):
+    """response_list_at projects each row by response_fields; both must be set."""
+    bad = [{
+        "operationId": "thingList",
+        "mcp_name": "x",
+        "description": "x",
+        "response_list_at": "rows",
+    }]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="response_list_at"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )
 ```
 
 - [ ] **Step 3: Run tests, confirm they fail**
@@ -1666,7 +1778,15 @@ def _validate_curation(
     operations: dict[str, tuple[str, str, dict]],
     curation: list[dict],
 ) -> None:
-    """Fail loudly on any drift between the curation and the spec."""
+    """Fail loudly on any drift between the curation and the spec.
+
+    Catches mistakes that would otherwise produce silent runtime bugs:
+    - operationId not in spec → no tool to back the handler
+    - sentinel value not recognized → request-time crash
+    - derived_params key not a real path/query param → value is silently dropped
+    - defaults key not a real arg name → LLM is shown a phantom parameter
+    - response_list_at without response_fields → per-row projection is undefined
+    """
     missing = sorted(
         {e["operationId"] for e in curation if e["operationId"] not in operations}
     )
@@ -1677,15 +1797,66 @@ def _validate_curation(
         )
 
     unknown_sentinels: list[tuple[str, str]] = []
+    bad_derived_keys: list[tuple[str, str]] = []
+    bad_default_keys: list[tuple[str, str]] = []
+    list_at_without_fields: list[str] = []
+
     for entry in curation:
+        op_id = entry["operationId"]
+        _, _, op = operations[op_id]
+        op_param_names = {
+            p["name"] for p in (op.get("parameters") or []) if isinstance(p, dict) and "name" in p
+        }
+        valid_arg_names = op_param_names | _body_property_names(op)
+
         for value in (entry.get("derived_params") or {}).values():
             if isinstance(value, str) and value.startswith("${") and value not in _KNOWN_SENTINELS:
-                unknown_sentinels.append((entry["operationId"], value))
+                unknown_sentinels.append((op_id, value))
+
+        for key in (entry.get("derived_params") or {}):
+            if key not in op_param_names:
+                bad_derived_keys.append((op_id, key))
+
+        for key in (entry.get("defaults") or {}):
+            if key not in valid_arg_names:
+                bad_default_keys.append((op_id, key))
+
+        if entry.get("response_list_at") and not entry.get("response_fields"):
+            list_at_without_fields.append(op_id)
+
     if unknown_sentinels:
         raise RuntimeError(
             f"mcp-tools.yaml uses unknown derived_params sentinel(s): {unknown_sentinels}. "
             f"Supported: {sorted(_KNOWN_SENTINELS)}."
         )
+    if bad_derived_keys:
+        raise RuntimeError(
+            f"mcp-tools.yaml derived_params keys not in op path/query params: {bad_derived_keys}. "
+            "derived_params only substitutes path or query parameters, not body fields."
+        )
+    if bad_default_keys:
+        raise RuntimeError(
+            f"mcp-tools.yaml defaults keys not in op params or body schema: {bad_default_keys}. "
+            "A default for a non-existent param would be shown to the LLM but silently dropped."
+        )
+    if list_at_without_fields:
+        raise RuntimeError(
+            f"mcp-tools.yaml entries with response_list_at but no response_fields: "
+            f"{list_at_without_fields}. response_list_at projects each row by response_fields; "
+            "both must be set together."
+        )
+
+
+def _body_property_names(op: dict) -> set[str]:
+    """Names of top-level properties in the op's application/json body schema."""
+    body = op.get("requestBody")
+    if not isinstance(body, dict):
+        return set()
+    json_body = (body.get("content") or {}).get("application/json")
+    if not isinstance(json_body, dict):
+        return set()
+    schema = json_body.get("schema") or {}
+    return set((schema.get("properties") or {}).keys())
 
 
 def _add_tool(
@@ -1696,45 +1867,12 @@ def _add_tool(
     input_schema: dict,
     handler: Any,
 ) -> None:
-    """Register a tool across FastMCP API variants.
+    """Register a tool with FastMCP 2.x.
 
-    FastMCP's tool-registration API has changed shape across versions. We try
-    three known paths in order; the test_server.py tests catch the case where
-    none of them works (the registered tool would be missing from the tool
-    listing).
+    FastMCP 2's `add_tool(fn, name=..., description=...)` derives the input
+    schema from `fn`'s signature. We synthesize a wrapper whose signature
+    mirrors the JSON Schema we built, so the derived tool schema matches.
     """
-    # Path 1: explicit Tool class (some FastMCP 2.x versions).
-    try:
-        from fastmcp.tools import Tool  # type: ignore[import-not-found]
-
-        tool = Tool(
-            name=name,
-            description=description,
-            input_schema=input_schema,
-            fn=handler,
-        )
-        mcp._tool_manager.add_tool(tool)
-        return
-    except (ImportError, AttributeError, TypeError):
-        pass
-
-    # Path 2: add_tool with input_schema keyword (some forks/versions).
-    try:
-        mcp.add_tool(
-            handler,
-            name=name,
-            description=description,
-            input_schema=input_schema,
-        )
-        return
-    except TypeError:
-        pass
-
-    # Path 3: derive schema from a synthesized function signature.
-    # FastMCP's modern add_tool signature is (fn, *, name, description) and
-    # it introspects fn's parameters to build the schema. We build a wrapper
-    # whose signature mirrors the JSON Schema, so the derived tool schema
-    # matches what we want.
     wrapper = _make_signed_wrapper(input_schema, handler)
     mcp.add_tool(wrapper, name=name, description=description)
 
@@ -1742,7 +1880,8 @@ def _add_tool(
 def _make_signed_wrapper(input_schema: dict, handler: Any) -> Any:
     """Build an async wrapper whose signature mirrors input_schema.
 
-    Used as a fallback when FastMCP requires signature-derived schemas.
+    FastMCP 2.x derives the tool's input schema from the registered function's
+    signature, so we build a wrapper whose params line up 1:1 with our schema.
     """
     import inspect
 
@@ -1785,7 +1924,7 @@ def _make_signed_wrapper(input_schema: dict, handler: Any) -> Any:
 - [ ] **Step 5: Run tests, confirm they pass**
 
 Run: `pytest tests/test_server.py -v`
-Expected: 4 passed.
+Expected: 7 passed.
 
 If `_tool_names` introspection fails because the installed FastMCP exposes neither `list_tools` nor `_tool_manager`, inspect `dir(mcp)` and update the helper. The test exists specifically to catch FastMCP API drift.
 
@@ -1806,20 +1945,37 @@ This is the env-loading + run loop. Tested manually in Task 19 (no automated tes
 - Modify: `hatchet_mcp/server.py` (append `main()` and helpers)
 - Create: `hatchet_mcp/__main__.py`
 
-- [ ] **Step 1: Append to `hatchet_mcp/server.py`**
+- [ ] **Step 1: Extend `hatchet_mcp/server.py` with `main()`**
+
+This step does two things to `server.py`: (a) replace the import block at the top of the file with the expanded version below (adds `asyncio`, `os`, `sys`, `Path`, `yaml`, and the new `.auth` / `.spec` imports — all alphabetized to keep ruff E402 + I happy), and (b) append the entry-point function bodies at the end of the file.
+
+**(a) Replace the import block at the top of `server.py` with:**
 
 ```python
-# === entry point ===
+"""FastMCP server assembly + entry point."""
+from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
+import httpx
 import yaml
+from fastmcp import FastMCP
 
 from .auth import get_tenant_id
+from .handler import call_operation
+from .schema import build_input_schema
 from .spec import index_operations, load_spec
+```
+
+**(b) Append to the end of `server.py`:**
+
+```python
+# === entry point ===
 
 
 def main() -> None:
@@ -1876,11 +2032,7 @@ def main() -> None:
 async def _serve(mcp: FastMCP, http_client: httpx.AsyncClient) -> None:
     """Run the MCP stdio loop, then close the HTTP client cleanly."""
     try:
-        if hasattr(mcp, "run_async"):
-            await mcp.run_async()
-        else:
-            # Fall back to sync run() on a thread so finally still runs.
-            await asyncio.to_thread(mcp.run)
+        await mcp.run_async()
     finally:
         await http_client.aclose()
 ```
@@ -1950,7 +2102,7 @@ These tests depend on `hatchet_mcp/hatchet-openapi.yaml` and `hatchet_mcp/mcp-to
 - [ ] **Step 6: Run the full server test file**
 
 Run: `pytest tests/test_server.py -v`
-Expected: all build_server tests + 2 new main() tests pass (6 passed total so far; Task 11 adds 1 more, Task 13 verifies the coverage gate).
+Expected: all build_server tests + 2 new main() tests pass (9 passed total so far; Task 11 adds 1 more, Task 13 verifies the coverage gate).
 
 - [ ] **Step 7: Commit**
 
