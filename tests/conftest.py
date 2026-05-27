@@ -84,3 +84,8 @@ def synthetic_spec() -> dict:
             },
         },
     }
+
+
+@pytest.fixture
+def auth_ctx() -> dict:
+    return {"token": "test-token", "tenant_id": "tenant-xyz"}
