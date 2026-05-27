@@ -1,0 +1,176 @@
+import httpx
+import pytest
+
+from hatchet_mcp import server
+
+
+async def _registered_tool_names(mcp) -> set[str]:
+    """Return the set of registered tool names from a FastMCP instance.
+
+    Probes multiple FastMCP introspection APIs in priority order so the test
+    survives FastMCP version drift:
+      1. ``get_tools()`` async (FastMCP 2.x) — returns a dict {name: Tool}
+      2. ``list_tools()`` async or sync — returns a list of Tool objects
+      3. ``_tool_manager._tools`` dict (internal, last resort)
+    """
+    # FastMCP 2.x: get_tools() returns a coroutine that resolves to dict
+    if hasattr(mcp, "get_tools"):
+        result = mcp.get_tools()
+        if hasattr(result, "__await__"):
+            result = await result
+        if isinstance(result, dict):
+            return set(result.keys())
+        # If it returned a list-like of Tool objects with .name
+        return {t.name for t in result}
+
+    # Older FastMCP: list_tools() returns a list of Tool-like objects
+    if hasattr(mcp, "list_tools"):
+        result = mcp.list_tools()
+        if hasattr(result, "__await__"):
+            result = await result
+        # May be a result wrapper with .tools attribute
+        if hasattr(result, "tools"):
+            result = result.tools
+        return {t.name for t in result}
+
+    # Internal fallback
+    if hasattr(mcp, "_tool_manager"):
+        return set(mcp._tool_manager._tools.keys())
+
+    raise AssertionError(f"don't know how to introspect FastMCP {type(mcp)!r}")
+
+
+async def test_build_server_registers_reads_only_when_writes_off(
+    operations_index, synthetic_curation, auth_ctx
+):
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        mcp = server.build_server(
+            operations=operations_index,
+            curation=synthetic_curation,
+            auth_ctx=auth_ctx,
+            http_client=http,
+            allow_writes=False,
+        )
+        names = await _registered_tool_names(mcp)
+        assert "list_things" in names
+        assert "list_tenant_things" in names
+        assert "cancel_thing" not in names
+
+
+async def test_build_server_registers_writes_when_writes_on(
+    operations_index, synthetic_curation, auth_ctx
+):
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        mcp = server.build_server(
+            operations=operations_index,
+            curation=synthetic_curation,
+            auth_ctx=auth_ctx,
+            http_client=http,
+            allow_writes=True,
+        )
+        names = await _registered_tool_names(mcp)
+        assert names == {"list_things", "list_tenant_things", "cancel_thing"}
+
+
+async def test_build_server_raises_on_missing_operation_id(
+    operations_index, synthetic_curation, auth_ctx
+):
+    bad = synthetic_curation + [
+        {"operationId": "doesNotExist", "mcp_name": "x", "description": "x"}
+    ]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="doesNotExist"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )
+
+
+async def test_build_server_raises_on_unknown_sentinel(
+    operations_index, synthetic_curation, auth_ctx
+):
+    bad = synthetic_curation + [
+        {
+            "operationId": "thingList",
+            "mcp_name": "y",
+            "description": "y",
+            "derived_params": {"limit": "${SOMETHING_ELSE}"},
+        }
+    ]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="sentinel"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )
+
+
+async def test_build_server_raises_on_unknown_derived_param_key(
+    operations_index, auth_ctx
+):
+    """derived_params keys must match a real path/query param on the op,
+    or path substitution silently does nothing and the LLM sees garbage."""
+    bad = [{
+        "operationId": "thingList",
+        "mcp_name": "x",
+        "description": "x",
+        "derived_params": {"nonexistent_param": "${AUTH_TENANT_ID}"},
+    }]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="derived_params"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )
+
+
+async def test_build_server_raises_on_unknown_default_key(
+    operations_index, auth_ctx
+):
+    """defaults keys must match a real param or body field, or the value is
+    shown to the LLM in the schema but silently dropped at request time."""
+    bad = [{
+        "operationId": "thingList",
+        "mcp_name": "x",
+        "description": "x",
+        "defaults": {"nonexistent_field": 42},
+    }]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="defaults"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )
+
+
+async def test_build_server_raises_on_response_list_at_without_response_fields(
+    operations_index, auth_ctx
+):
+    """response_list_at projects each row by response_fields; both must be set."""
+    bad = [{
+        "operationId": "thingList",
+        "mcp_name": "x",
+        "description": "x",
+        "response_list_at": "rows",
+    }]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="response_list_at"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )

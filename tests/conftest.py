@@ -89,3 +89,34 @@ def synthetic_spec() -> dict:
 @pytest.fixture
 def auth_ctx() -> dict:
     return {"token": "test-token", "tenant_id": "tenant-xyz"}
+
+
+@pytest.fixture
+def synthetic_curation() -> list[dict]:
+    return [
+        {
+            "operationId": "thingList",
+            "mcp_name": "list_things",
+            "description": "List things.",
+            "defaults": {"limit": 20},
+        },
+        {
+            "operationId": "tenantThingList",
+            "mcp_name": "list_tenant_things",
+            "description": "List tenant things.",
+            "derived_params": {"tenant": "${AUTH_TENANT_ID}"},
+        },
+        {
+            "operationId": "thingCancel",
+            "mcp_name": "cancel_thing",
+            "description": "Cancel a thing.",
+            "requires_write": True,
+            "derived_params": {"tenant": "${AUTH_TENANT_ID}"},
+        },
+    ]
+
+
+@pytest.fixture
+def operations_index(synthetic_spec):
+    from hatchet_mcp.spec import index_operations
+    return index_operations(synthetic_spec)
