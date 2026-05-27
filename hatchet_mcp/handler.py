@@ -33,7 +33,7 @@ async def call_operation(
     try:
         path = _substitute_path(path_template, args, derived, auth_ctx)
         query = _build_query(op, args)
-        body = _build_body(op, args) if method.lower() in {"post", "put", "patch"} else None
+        body = _build_body_for(op, args, method)
         headers = auth_headers(auth_ctx["token"])
     except RuntimeError:
         raise  # unknown sentinel etc. — fail loud at request time
@@ -43,7 +43,7 @@ async def call_operation(
             method.upper(),
             path,
             params=query or None,
-            json=body if body else None,
+            json=body,
             headers=headers,
         )
     except httpx.HTTPError as exc:
@@ -137,6 +137,26 @@ def _build_query(op: dict, args: dict) -> dict:
         if arg_key in args:
             out[name] = args.pop(arg_key)
     return out
+
+
+def _build_body_for(op: dict, args: dict, method: str) -> dict | None:
+    """Return the JSON body dict for the request, or None if no body is appropriate.
+
+    Returns None when (a) the method doesn't take a body, or (b) the op has no
+    `application/json` requestBody. Returns an empty dict `{}` when the op
+    declares a JSON body but the LLM provided no matching args — some Hatchet
+    write endpoints (e.g. cancel/replay with optional filter) require an
+    explicit empty JSON body for the wire to be a valid POST.
+    """
+    if method.lower() not in {"post", "put", "patch"}:
+        return None
+    body = op.get("requestBody")
+    if not isinstance(body, dict):
+        return None
+    json_body = (body.get("content") or {}).get("application/json")
+    if not isinstance(json_body, dict):
+        return None
+    return _build_body(op, args)
 
 
 def _build_body(op: dict, args: dict) -> dict:

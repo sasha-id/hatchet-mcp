@@ -228,3 +228,38 @@ async def test_hyphenated_path_param_substituted_from_sanitized_arg(auth_ctx):
                 {}, {"v1_workflow_run": "run-abc"}, http, auth_ctx,
             )
             assert route.called
+
+
+async def test_post_with_json_body_sends_empty_dict_when_no_args(auth_ctx):
+    """A POST op that declares an application/json requestBody must send
+    `{}` on the wire even when the LLM provides no body args — some Hatchet
+    write endpoints (cancel/replay with no filter) require an explicit JSON body."""
+    op = {
+        "operationId": "cancelAll",
+        "parameters": [],
+        "requestBody": {
+            "content": {"application/json": {"schema": {"type": "object"}}},
+        },
+    }
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with respx.mock(base_url="https://hatchet.test") as r:
+            route = r.post("/api/v1/cancel-all", json={}).respond(200, json={"ok": True})
+            await handler.call_operation(
+                _op_meta("post", "/api/v1/cancel-all", op), {}, {}, http, auth_ctx,
+            )
+            assert route.called
+
+
+async def test_post_without_requestBody_sends_no_body(auth_ctx):
+    """A POST op with no requestBody in the spec must NOT send a JSON body
+    (would set an unwanted Content-Type)."""
+    op = {"operationId": "ping", "parameters": []}
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with respx.mock(base_url="https://hatchet.test") as r:
+            route = r.post("/api/v1/ping").respond(200, json={"ok": True})
+            await handler.call_operation(
+                _op_meta("post", "/api/v1/ping", op), {}, {}, http, auth_ctx,
+            )
+            assert route.called
+            # Verify no JSON body was sent
+            assert route.calls.last.request.content == b""

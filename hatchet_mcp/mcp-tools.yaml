@@ -51,7 +51,7 @@ tools:
       a single task in a workflow run. Use this to diagnose why a task failed.
       Pass the task external ID as the `task` argument.
     response_list_at: rows
-    response_fields: [createdAt, message, level, taskId]
+    response_fields: [createdAt, message, level, taskExternalId]
 
   - operationId: "v1-task-event:list"
     mcp_name: get_task_events
