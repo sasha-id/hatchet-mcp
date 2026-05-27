@@ -7,11 +7,9 @@ from pathlib import Path
 
 import yaml
 
+import hatchet_mcp
 from hatchet_mcp.server import _validate_curation
 from hatchet_mcp.spec import index_operations, load_spec
-
-
-import hatchet_mcp
 
 PKG_ROOT = Path(hatchet_mcp.__file__).resolve().parent
 
