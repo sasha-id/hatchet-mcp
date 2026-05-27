@@ -324,58 +324,68 @@ git commit -m "chore: pin Hatchet OpenAPI spec via fetch-spec.sh"
 # Each entry must reference an operationId present in hatchet_mcp/hatchet-openapi.yaml
 # (drift validated at startup and in test_spec_drift.py).
 # Lives inside the hatchet_mcp/ package so it ships with the wheel.
+#
+# Hatchet's operationIds use kebab-case-with-colons (e.g. `workflow:list`).
+# Quote them in YAML to keep the colon from being parsed as a key/value separator.
+# Path params with hyphens (e.g. `{v1-workflow-run}`) are sanitized to underscores
+# in the LLM-facing input schema (e.g. `v1_workflow_run`); see schema.py / handler.py.
 
 tools:
-  - operationId: workflowList
+  - operationId: "workflow:list"
     mcp_name: list_workflows
     description: |
       List all workflows registered for the current tenant. Use this when
       the user asks what workflows are available, or to discover the name
       to use for triggering.
+    derived_params:
+      tenant: ${AUTH_TENANT_ID}
     response_list_at: rows
     response_fields: [metadata.id, name, description]
 
-  - operationId: v1WorkflowRunList
+  - operationId: "v1-workflow-run:list"
     mcp_name: list_runs
     description: |
       List recent workflow runs. Use this to answer questions about recent
-      activity, failures, or to find a run ID for further inspection.
-      Defaults to the last 24 hours, max 20 results — adjust if user asks
-      for more.
+      activity, failures, or to find a run ID for further inspection. The
+      `since` arg is required (ISO 8601 datetime); supply a value within the
+      last day or two for recent activity unless the user asks for a wider
+      window. `only_tasks=false` (default) includes DAG-style multi-step
+      workflows in addition to single tasks.
     derived_params:
       tenant: ${AUTH_TENANT_ID}
     defaults:
-      since_hours: 24
       limit: 20
+      only_tasks: false
     response_list_at: rows
     response_fields: [metadata.id, status, displayName, startedAt, finishedAt, workflowVersionId]
 
-  - operationId: v1WorkflowRunGet
+  - operationId: "v1-workflow-run:get"
     mcp_name: get_run
     description: |
-      Get full details of a specific workflow run by ID, including all
-      tasks, their statuses, inputs, and outputs.
-    derived_params:
-      tenant: ${AUTH_TENANT_ID}
+      Get full details of a specific workflow run by its external ID, including
+      all tasks, their statuses, inputs, and outputs. Pass the run ID as the
+      `v1_workflow_run` argument.
 
-  - operationId: logLineList
-    mcp_name: get_run_logs
+  - operationId: "v1-log-line:list"
+    mcp_name: get_task_logs
     description: |
-      Get application-level log output (print statements, logger calls)
-      for a workflow run. Use this to diagnose why a task failed.
-    derived_params:
-      tenant: ${AUTH_TENANT_ID}
+      Get application-level log output (print statements, logger calls) for
+      a single task in a workflow run. Use this to diagnose why a task failed.
+      Pass the task external ID as the `task` argument.
+    response_list_at: rows
+    response_fields: [createdAt, message, level, taskId]
 
-  - operationId: v1TaskEventList
-    mcp_name: get_run_events
+  - operationId: "v1-task-event:list"
+    mcp_name: get_task_events
     description: |
-      Get the lifecycle event log for a workflow run (queued, started,
-      finished, failed events with timestamps). Use this to understand
-      the sequence of what happened.
-    derived_params:
-      tenant: ${AUTH_TENANT_ID}
+      Get the lifecycle event log for a single task in a workflow run
+      (queued, started, finished, failed events with timestamps). Use this
+      to understand the sequence of what happened. Pass the task external
+      ID as the `task` argument.
+    response_list_at: rows
+    response_fields: [timestamp, eventType, message, errorMessage]
 
-  - operationId: workerList
+  - operationId: "worker:list"
     mcp_name: list_workers
     description: |
       List all workers connected to the current tenant. Use this to check
@@ -387,35 +397,37 @@ tools:
 
   # === WRITES (registered only when HATCHET_MCP_ALLOW_WRITES=true) ===
 
-  - operationId: v1WorkflowRunTrigger
+  - operationId: "v1-workflow-run:create"
     mcp_name: trigger_workflow
     description: |
-      Trigger a new run of a registered workflow with the given input.
-      Returns the new run ID. Does not wait for completion — use get_run
-      to poll for results.
+      Trigger a new run of a registered workflow with the given input. Returns
+      the new run details. Does not wait for completion — use get_run to poll
+      for results. `workflowName` and `input` are required.
     requires_write: true
     derived_params:
       tenant: ${AUTH_TENANT_ID}
 
-  - operationId: v1TaskCancel
+  - operationId: "v1-task:cancel"
     mcp_name: cancel_run
     description: |
-      Cancel a specific running or queued workflow run by ID.
+      Cancel running or queued tasks by external ID. Pass `externalIds` as a
+      list containing the run or task ID(s) to cancel.
     requires_write: true
     derived_params:
       tenant: ${AUTH_TENANT_ID}
 
-  - operationId: v1TaskReplay
+  - operationId: "v1-task:replay"
     mcp_name: replay_run
     description: |
-      Replay a previously failed or cancelled run with the same input.
-      Returns a new run ID.
+      Replay previously failed or cancelled tasks with the same input. Pass
+      `externalIds` as a list containing the run or task ID(s) to replay.
     requires_write: true
     derived_params:
       tenant: ${AUTH_TENANT_ID}
 ```
 
-If Task 2 step 4 surfaced any renamed operationIds, substitute them here.
+These operationIds were confirmed against the fetched spec (Hatchet @ `afbde7cf`).
+If a future `fetch-spec.sh` run surfaces renames, update the IDs here to match.
 
 - [ ] **Step 2: Sanity-check YAML loads**
 
@@ -825,6 +837,44 @@ def test_index_operations_raises_on_duplicate_op_id(synthetic_spec):
     }
     with pytest.raises(RuntimeError, match="duplicate"):
         spec.index_operations(synthetic_spec)
+
+
+def test_index_operations_resolves_body_schema_ref():
+    """When requestBody.application/json.schema is a $ref, it must be inlined
+    at index time so downstream (schema.py, handler.py) can see the properties."""
+    spec_dict = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/x": {
+                "post": {
+                    "operationId": "createX",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/XReq"}
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "ok"}},
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "XReq": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                }
+            }
+        },
+    }
+    index = spec.index_operations(spec_dict)
+    _, _, op = index["createX"]
+    body_schema = op["requestBody"]["content"]["application/json"]["schema"]
+    assert "$ref" not in body_schema
+    assert body_schema["properties"]["name"]["type"] == "string"
+    assert body_schema["required"] == ["name"]
 ```
 
 - [ ] **Step 3: Run tests, confirm they fail**
@@ -858,8 +908,10 @@ def index_operations(spec_dict: dict) -> dict[str, tuple[str, str, dict]]:
     Path-level fields (`summary`, `description`, `parameters`, ...) are skipped.
     Operations without an `operationId` are skipped. Duplicate operationIds
     raise RuntimeError because a curation entry could otherwise resolve to
-    either one.
+    either one. Body schemas referenced via `$ref` are inlined so that
+    downstream (schema.py, handler.py) can see properties directly.
     """
+    components = (spec_dict.get("components") or {}).get("schemas") or {}
     index: dict[str, tuple[str, str, dict]] = {}
     for path, path_item in (spec_dict.get("paths") or {}).items():
         if not isinstance(path_item, dict):
@@ -876,14 +928,54 @@ def index_operations(spec_dict: dict) -> dict[str, tuple[str, str, dict]]:
                     f"duplicate operationId {op_id!r} in spec: "
                     f"{prev_method.upper()} {prev_path} and {method.upper()} {path}"
                 )
-            index[op_id] = (method, path, op)
+            index[op_id] = (method, path, _resolve_body_schema_ref(op, components))
     return index
+
+
+def _resolve_body_schema_ref(op: dict, components: dict) -> dict:
+    """Inline an `application/json` requestBody schema's top-level `$ref`.
+
+    Hatchet's bundled spec keeps body schemas as `$ref` pointers into
+    `components.schemas`. Downstream code (`schema.build_input_schema`,
+    `handler._build_body`) iterates `schema["properties"]` directly, so the
+    reference must be inlined first. Returns a shallow-copied op; returns the
+    op unchanged if there's no body, no ref, or the ref doesn't resolve.
+    Nested `$ref` inside properties is intentionally left alone — v1 only
+    inspects top-level body properties.
+    """
+    body = op.get("requestBody")
+    if not isinstance(body, dict):
+        return op
+    content = body.get("content") or {}
+    json_body = content.get("application/json")
+    if not isinstance(json_body, dict):
+        return op
+    schema = json_body.get("schema")
+    if not isinstance(schema, dict) or "$ref" not in schema:
+        return op
+    ref = schema["$ref"]
+    if not isinstance(ref, str) or not ref.startswith("#/components/schemas/"):
+        return op
+    name = ref.rsplit("/", 1)[-1]
+    resolved = components.get(name)
+    if not isinstance(resolved, dict):
+        return op
+    return {
+        **op,
+        "requestBody": {
+            **body,
+            "content": {
+                **content,
+                "application/json": {**json_body, "schema": resolved},
+            },
+        },
+    }
 ```
 
 - [ ] **Step 5: Run tests, confirm they pass**
 
 Run: `pytest tests/test_spec.py -v`
-Expected: 5 passed.
+Expected: 6 passed.
 
 - [ ] **Step 6: Commit**
 
@@ -965,6 +1057,29 @@ def test_required_excludes_derived_params(synthetic_spec):
     cfg = {"derived_params": {"tenant": "${AUTH_TENANT_ID}"}}
     out = schema.build_input_schema(_op(synthetic_spec, "tenantThingList"), cfg)
     assert "tenant" not in out["required"]
+
+
+def test_hyphenated_param_names_are_sanitized_to_underscores():
+    """Hatchet uses hyphenated path param names like {v1-workflow-run} which
+    can't be Python kwargs. build_input_schema must translate to underscored
+    names for the LLM-facing schema."""
+    op = {
+        "operationId": "getThing",
+        "parameters": [
+            {
+                "name": "v1-workflow-run",
+                "in": "path",
+                "required": True,
+                "schema": {"type": "string", "format": "uuid"},
+                "description": "The run ID",
+            },
+        ],
+    }
+    out = schema.build_input_schema(op, {})
+    assert "v1_workflow_run" in out["properties"]
+    assert "v1-workflow-run" not in out["properties"]
+    assert "v1_workflow_run" in out["required"]
+    assert out["properties"]["v1_workflow_run"]["description"] == "The run ID"
 ```
 
 - [ ] **Step 2: Run tests, confirm they fail**
@@ -989,6 +1104,11 @@ def build_input_schema(op: dict, tool_cfg: dict) -> dict:
     - Applies any `tool_cfg["defaults"]` as JSON Schema `default` values.
     - Preserves each param's `description`.
     - Marks required: path params (always) + body required + LLM-required.
+    - Sanitizes hyphenated param names to underscores for the LLM-facing
+      schema (Python kwargs can't contain hyphens). The handler unsanitizes
+      at request time via the same `replace("-", "_")` rule. derived_params
+      and defaults keys in curation use the *original* spec names (with
+      hyphens); they're matched before sanitization.
     """
     derived = set((tool_cfg.get("derived_params") or {}).keys())
     defaults = tool_cfg.get("defaults") or {}
@@ -1000,31 +1120,39 @@ def build_input_schema(op: dict, tool_cfg: dict) -> dict:
         name = param.get("name")
         if not name or name in derived:
             continue
+        safe_name = _sanitize(name)
         prop = dict(param.get("schema") or {})
         if "description" in param:
             prop["description"] = param["description"]
         if name in defaults:
             prop["default"] = defaults[name]
-        properties[name] = prop
+        properties[safe_name] = prop
         if param.get("required") or param.get("in") == "path":
-            required.append(name)
+            required.append(safe_name)
 
     body_schema = _extract_json_body_schema(op)
     if body_schema:
         for name, prop in (body_schema.get("properties") or {}).items():
             if name in derived:
                 continue
-            properties[name] = dict(prop)
+            safe_name = _sanitize(name)
+            properties[safe_name] = dict(prop)
             if name in defaults:
-                properties[name]["default"] = defaults[name]
+                properties[safe_name]["default"] = defaults[name]
         for name in body_schema.get("required") or []:
-            if name not in derived and name not in required:
-                required.append(name)
+            safe_name = _sanitize(name)
+            if name not in derived and safe_name not in required:
+                required.append(safe_name)
 
     schema: dict[str, Any] = {"type": "object", "properties": properties}
     if required:
         schema["required"] = required
     return schema
+
+
+def _sanitize(name: str) -> str:
+    """Map an OpenAPI param name to a valid Python identifier."""
+    return name.replace("-", "_")
 
 
 def _extract_json_body_schema(op: dict) -> dict | None:
@@ -1042,7 +1170,7 @@ def _extract_json_body_schema(op: dict) -> dict | None:
 - [ ] **Step 4: Run tests, confirm they pass**
 
 Run: `pytest tests/test_schema.py -v`
-Expected: 6 passed.
+Expected: 7 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -1285,6 +1413,26 @@ async def test_response_list_at_missing_returns_empty_list(auth_ctx):
                 _op_meta("get", "/api/v1/x", op), cfg, {}, http, auth_ctx,
             )
             assert out == {"rows": []}
+
+
+async def test_hyphenated_path_param_substituted_from_sanitized_arg(auth_ctx):
+    """The path template has {v1-workflow-run}; the LLM provides v1_workflow_run.
+    The handler must un-sanitize when looking up args."""
+    op = {
+        "operationId": "x",
+        "parameters": [
+            {"name": "v1-workflow-run", "in": "path", "required": True,
+             "schema": {"type": "string"}},
+        ],
+    }
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with respx.mock(base_url="https://hatchet.test") as r:
+            route = r.get("/api/v1/runs/run-abc").respond(200, json={})
+            await handler.call_operation(
+                _op_meta("get", "/api/v1/runs/{v1-workflow-run}", op),
+                {}, {"v1_workflow_run": "run-abc"}, http, auth_ctx,
+            )
+            assert route.called
 ```
 
 - [ ] **Step 3: Run tests, confirm they fail**
@@ -1306,6 +1454,7 @@ import httpx
 
 from . import errors
 from .auth import auth_headers
+from .schema import _sanitize
 
 _log = logging.getLogger(__name__)
 
@@ -1384,8 +1533,10 @@ def _substitute_path(
 ) -> str:
     """Replace each {param} in the path template.
 
-    Pulls from derived_params first (resolving sentinels), falling back to
-    `args` (which the call consumes — popped values won't appear in query/body).
+    Pulls from derived_params first (resolving sentinels), then from `args`
+    (the LLM-provided dict, keyed by sanitized — underscored — names since
+    that's what the input schema exposed). Popping from args means a value
+    consumed by the path won't also leak into query/body.
     """
     out = template
     for _, field_name, _, _ in string.Formatter().parse(template):
@@ -1393,13 +1544,14 @@ def _substitute_path(
             continue
         if field_name in derived:
             value = _resolve_sentinel(derived[field_name], auth_ctx)
-        elif field_name in args:
-            value = args.pop(field_name)
         else:
-            raise RuntimeError(
-                f"missing required path parameter {field_name!r} "
-                f"for template {template!r}"
-            )
+            arg_key = _sanitize(field_name)
+            if arg_key not in args:
+                raise RuntimeError(
+                    f"missing required path parameter {field_name!r} "
+                    f"(expected as {arg_key!r} in args) for template {template!r}"
+                )
+            value = args.pop(arg_key)
         out = out.replace("{" + field_name + "}", str(value))
     return out
 
@@ -1415,7 +1567,12 @@ def _resolve_sentinel(sentinel: str, auth_ctx: dict) -> str:
 
 
 def _build_query(op: dict, args: dict) -> dict:
-    """Pull remaining args matching the op's `in: query` parameters."""
+    """Pull remaining args matching the op's `in: query` parameters.
+
+    Wire keys use the spec's original parameter name. Args are keyed by the
+    sanitized name (what the LLM-facing schema exposed), so look up via
+    `_sanitize`.
+    """
     out: dict[str, Any] = {}
     for param in op.get("parameters") or []:
         if param.get("in") != "query":
@@ -1423,17 +1580,22 @@ def _build_query(op: dict, args: dict) -> dict:
         name = param.get("name")
         if not name:
             continue
-        if name in args:
-            out[name] = args.pop(name)
+        arg_key = _sanitize(name)
+        if arg_key in args:
+            out[name] = args.pop(arg_key)
     return out
 
 
 def _build_body(op: dict, args: dict) -> dict:
     """Build a JSON body from remaining args matching the body schema's properties.
 
+    Wire keys use the spec's original property name. Args are keyed by the
+    sanitized name, so look up via `_sanitize` and write back the original.
+
     If the body schema declares properties, only matching args go into the body.
     If the schema has no declared properties (free-form object), all remaining
-    args become the body — the LLM is expected to follow the op's documentation.
+    args become the body keyed by their (sanitized) names — the LLM is expected
+    to follow the op's documentation.
     """
     body = op.get("requestBody")
     if not isinstance(body, dict):
@@ -1448,8 +1610,9 @@ def _build_body(op: dict, args: dict) -> dict:
     if properties:
         out: dict[str, Any] = {}
         for name in properties:
-            if name in args:
-                out[name] = args.pop(name)
+            arg_key = _sanitize(name)
+            if arg_key in args:
+                out[name] = args.pop(arg_key)
         return out
 
     # Free-form body — drain args into the body.
@@ -1476,7 +1639,7 @@ def _project_fields(data: Any, fields: list[str]) -> dict:
 - [ ] **Step 5: Run tests, confirm they pass**
 
 Run: `pytest tests/test_handler.py -v`
-Expected: 13 passed.
+Expected: 14 passed.
 
 If `test_non_json_2xx_response_wrapped` fails because the detail doesn't include "not json", inspect `errors._extract_detail` — it should return the first 200 chars of the body when JSON parse fails. The test asserts `"not json" in out["detail"]` so the truncation should preserve that.
 
