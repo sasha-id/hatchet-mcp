@@ -85,18 +85,34 @@ def _validate_curation(
 
     Catches mistakes that would otherwise produce silent runtime bugs:
     - operationId not in spec → no tool to back the handler
+    - duplicate mcp_name → second registration silently replaces the first
     - sentinel value not recognized → request-time crash
     - derived_params key not a real path/query param → value is silently dropped
     - defaults key not a real arg name → LLM is shown a phantom parameter
     - response_list_at without response_fields → per-row projection is undefined
+
+    All categories are collected and reported in a single RuntimeError so the
+    contributor sees every offense in one pass instead of fixing-and-rerunning.
     """
+    errors_seen: list[str] = []
+
     missing = sorted(
         {e["operationId"] for e in curation if e["operationId"] not in operations}
     )
     if missing:
-        raise RuntimeError(
-            f"mcp-tools.yaml references operationIds not found in spec: {missing}. "
+        errors_seen.append(
+            f"operationIds not found in spec: {missing}. "
             "Re-run scripts/fetch-spec.sh and adjust mcp-tools.yaml if Hatchet renamed them."
+        )
+
+    name_counts: dict[str, int] = {}
+    for entry in curation:
+        name_counts[entry["mcp_name"]] = name_counts.get(entry["mcp_name"], 0) + 1
+    duplicates = sorted(n for n, c in name_counts.items() if c > 1)
+    if duplicates:
+        errors_seen.append(
+            f"duplicate mcp_name values: {duplicates}. "
+            "FastMCP would silently let the later entry shadow the earlier one."
         )
 
     unknown_sentinels: list[tuple[str, str]] = []
@@ -106,6 +122,8 @@ def _validate_curation(
 
     for entry in curation:
         op_id = entry["operationId"]
+        if op_id not in operations:
+            continue  # already reported in `missing`
         _, _, op = operations[op_id]
         op_param_names = {
             p["name"]
@@ -130,26 +148,28 @@ def _validate_curation(
             list_at_without_fields.append(op_id)
 
     if unknown_sentinels:
-        raise RuntimeError(
-            f"mcp-tools.yaml uses unknown derived_params sentinel(s): {unknown_sentinels}. "
+        errors_seen.append(
+            f"unknown derived_params sentinel(s): {unknown_sentinels}. "
             f"Supported: {sorted(_KNOWN_SENTINELS)}."
         )
     if bad_derived_keys:
-        raise RuntimeError(
-            f"mcp-tools.yaml derived_params keys not in op path/query params: {bad_derived_keys}. "
+        errors_seen.append(
+            f"derived_params keys not in op path/query params: {bad_derived_keys}. "
             "derived_params only substitutes path or query parameters, not body fields."
         )
     if bad_default_keys:
-        raise RuntimeError(
-            f"mcp-tools.yaml defaults keys not in op params or body schema: {bad_default_keys}. "
+        errors_seen.append(
+            f"defaults keys not in op params or body schema: {bad_default_keys}. "
             "A default for a non-existent param would be shown to the LLM but silently dropped."
         )
     if list_at_without_fields:
-        raise RuntimeError(
-            f"mcp-tools.yaml entries with response_list_at but no response_fields: "
-            f"{list_at_without_fields}. response_list_at projects each row by response_fields; "
-            "both must be set together."
+        errors_seen.append(
+            f"response_list_at without response_fields on: {list_at_without_fields}. "
+            "response_list_at projects each row by response_fields; both must be set together."
         )
+
+    if errors_seen:
+        raise RuntimeError("mcp-tools.yaml validation failed:\n  - " + "\n  - ".join(errors_seen))
 
 
 def _body_property_names(op: dict) -> set[str]:
@@ -259,7 +279,11 @@ def main() -> None:
         force=True,
     )
 
-    tenant_id = get_tenant_id(token, env_tenant)
+    try:
+        tenant_id = get_tenant_id(token, env_tenant)
+    except RuntimeError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        sys.exit(2)
     auth_ctx = {"token": token, "tenant_id": tenant_id}
 
     pkg_root = Path(__file__).resolve().parent
