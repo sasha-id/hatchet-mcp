@@ -263,3 +263,45 @@ async def test_post_without_requestBody_sends_no_body(auth_ctx):
             assert route.called
             # Verify no JSON body was sent
             assert route.calls.last.request.content == b""
+
+
+async def test_post_body_built_from_declared_properties_excludes_none_and_unmatched(
+    auth_ctx
+):
+    """When the body schema declares `properties`, only matching args ship — and
+    None-valued matches are dropped (FastMCP fills None for omitted optionals).
+
+    This covers the `if properties:` branch in _build_body, which the
+    free-form-body tests above don't exercise. It's the path cancel_run and
+    replay_run actually use in production."""
+    op = {
+        "operationId": "cancel",
+        "parameters": [],
+        "requestBody": {
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "externalIds": {"type": "array"},
+                            "filter": {"type": "object"},
+                        },
+                    }
+                }
+            }
+        },
+    }
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with respx.mock(base_url="https://hatchet.test") as r:
+            # Body should contain ONLY externalIds: filter is None (omitted)
+            # and untouched_extra is not in the schema's properties.
+            route = r.post(
+                "/api/v1/cancel", json={"externalIds": ["run-1"]}
+            ).respond(200, json={"ok": True})
+            await handler.call_operation(
+                _op_meta("post", "/api/v1/cancel", op),
+                {},
+                {"externalIds": ["run-1"], "filter": None, "untouched_extra": "x"},
+                http, auth_ctx,
+            )
+            assert route.called

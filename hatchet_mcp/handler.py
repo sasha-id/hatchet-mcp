@@ -124,7 +124,10 @@ def _build_query(op: dict, args: dict) -> dict:
 
     Wire keys use the spec's original parameter name. Args are keyed by the
     sanitized name (what the LLM-facing schema exposed), so look up via
-    `_sanitize`.
+    `_sanitize`. None-valued args are dropped: FastMCP/Pydantic binds every
+    parameter in the wrapper signature and fills `None` for omitted optionals,
+    so without this check we'd ship `?offset=&statuses=&…` to Hatchet, which
+    rejects them as malformed.
     """
     out: dict[str, Any] = {}
     for param in op.get("parameters") or []:
@@ -134,7 +137,7 @@ def _build_query(op: dict, args: dict) -> dict:
         if not name:
             continue
         arg_key = _sanitize(name)
-        if arg_key in args:
+        if arg_key in args and args[arg_key] is not None:
             out[name] = args.pop(arg_key)
     return out
 
@@ -184,12 +187,13 @@ def _build_body(op: dict, args: dict) -> dict:
         out: dict[str, Any] = {}
         for name in properties:
             arg_key = _sanitize(name)
-            if arg_key in args:
+            if arg_key in args and args[arg_key] is not None:
                 out[name] = args.pop(arg_key)
         return out
 
-    # Free-form body — drain args into the body.
-    out = dict(args)
+    # Free-form body — drain args into the body. Drop None values for the same
+    # reason as _build_query: FastMCP binds every wrapper param with a default.
+    out = {k: v for k, v in args.items() if v is not None}
     args.clear()
     return out
 

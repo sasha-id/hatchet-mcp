@@ -241,3 +241,70 @@ async def test_stdout_stays_empty_during_build_and_handler_call(
         f"Something wrote to stdout during build/call: {buf.getvalue()!r}. "
         "Anything on stdout corrupts the MCP JSON-RPC protocol."
     )
+
+
+async def test_tool_invocation_through_fastmcp_drops_none_defaults(
+    operations_index, synthetic_curation, auth_ctx
+):
+    """FastMCP/Pydantic binds every wrapper parameter, filling None for omitted
+    optionals. The handler must drop those before sending the request, or
+    Hatchet sees ?param=&otherparam= and 400s. This test exercises the FULL
+    stack — Tool.run → wrapper → _handler → call_operation → httpx — to catch
+    regressions that direct call_operation tests miss.
+
+    We use the synthetic 'list_tenant_things' tool which has a single optional
+    query param (since_hours) plus the derived 'tenant' path param. Calling
+    tool.run({}) should NOT include since_hours=None on the wire.
+    """
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        mcp = server.build_server(
+            operations=operations_index,
+            curation=synthetic_curation,
+            auth_ctx=auth_ctx,
+            http_client=http,
+            allow_writes=False,
+        )
+        tools = await mcp.get_tools()
+        tool = tools["list_tenant_things"]
+
+        with respx.mock(base_url="https://hatchet.test") as r:
+            route = r.get("/api/v1/tenants/tenant-xyz/things").respond(200, json={})
+            await tool.run({})
+
+            assert route.called
+            sent_url = str(route.calls.last.request.url)
+            assert "since_hours=" not in sent_url, (
+                f"None-valued optional leaked onto the wire: {sent_url}"
+            )
+
+
+async def test_validate_curation_rejects_duplicate_mcp_names(
+    operations_index, auth_ctx
+):
+    bad = [
+        {"operationId": "thingList", "mcp_name": "same_name", "description": "a"},
+        {"operationId": "tenantThingList", "mcp_name": "same_name",
+         "description": "b", "derived_params": {"tenant": "${AUTH_TENANT_ID}"}},
+    ]
+    async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+        with pytest.raises(RuntimeError, match="duplicate"):
+            server.build_server(
+                operations=operations_index,
+                curation=bad,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=False,
+            )
+
+
+def test_main_exits_when_token_not_jwt_and_no_tenant_fallback(monkeypatch, capsys):
+    """Non-JWT tokens (e.g. opaque API keys) raise RuntimeError from get_tenant_id.
+    main() must catch it and exit cleanly instead of dumping a traceback."""
+    monkeypatch.setenv("HATCHET_API_TOKEN", "not-a-jwt-just-some-string")
+    monkeypatch.delenv("HATCHET_TENANT_ID", raising=False)
+    with pytest.raises(SystemExit) as ei:
+        server.main()
+    assert ei.value.code == 2
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "tenant" in err.lower()
