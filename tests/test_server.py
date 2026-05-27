@@ -1,4 +1,5 @@
 import httpx
+import jwt
 import pytest
 
 from hatchet_mcp import server
@@ -174,3 +175,33 @@ async def test_build_server_raises_on_response_list_at_without_response_fields(
                 http_client=http,
                 allow_writes=False,
             )
+
+
+def test_main_runs_through_to_asyncio_run(monkeypatch):
+    """Happy path: env → JWT decode → file loads → build_server → asyncio.run."""
+    token = jwt.encode({"sub": "tenant-xyz", "exp": 9999999999}, "x", algorithm="HS256")
+    monkeypatch.setenv("HATCHET_API_TOKEN", token)
+    monkeypatch.setenv("HATCHET_API_URL", "https://example.test")
+    monkeypatch.delenv("HATCHET_TENANT_ID", raising=False)
+    monkeypatch.delenv("HATCHET_MCP_ALLOW_WRITES", raising=False)
+
+    captured = {"ran": False}
+
+    def fake_run(coro):
+        captured["ran"] = True
+        coro.close()  # avoid "coroutine was never awaited" warning
+
+    monkeypatch.setattr("asyncio.run", fake_run)
+
+    server.main()  # should not raise
+
+    assert captured["ran"], "main() did not reach asyncio.run"
+
+
+def test_main_exits_when_token_missing(monkeypatch, capsys):
+    monkeypatch.delenv("HATCHET_API_TOKEN", raising=False)
+    with pytest.raises(SystemExit) as ei:
+        server.main()
+    assert ei.value.code == 2
+    err = capsys.readouterr().err
+    assert "HATCHET_API_TOKEN" in err

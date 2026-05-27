@@ -1,15 +1,22 @@
 """FastMCP server assembly + entry point."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import sys
+from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 from fastmcp import FastMCP
 from fastmcp.tools.tool_manager import Tool
 
+from .auth import get_tenant_id
 from .handler import call_operation
 from .schema import build_input_schema
+from .spec import index_operations, load_spec
 
 _log = logging.getLogger(__name__)
 
@@ -225,3 +232,65 @@ def _make_signed_wrapper(input_schema: dict, handler: Any) -> Any:
     wrapper.__signature__ = inspect.Signature(params)  # type: ignore[attr-defined]
     wrapper.__annotations__ = annotations  # type: ignore[attr-defined]
     return wrapper
+
+
+# === entry point ===
+
+
+def main() -> None:
+    """Console-script entry. Loads env, builds the server, runs the stdio loop."""
+    token = os.environ.get("HATCHET_API_TOKEN")
+    if not token:
+        sys.stderr.write(
+            "error: HATCHET_API_TOKEN env var is required. "
+            "Set it to a Hatchet bearer token and retry.\n"
+        )
+        sys.exit(2)
+
+    api_url = os.environ.get("HATCHET_API_URL", "https://app.hatchet.run").rstrip("/")
+    env_tenant = os.environ.get("HATCHET_TENANT_ID") or None
+    allow_writes = os.environ.get("HATCHET_MCP_ALLOW_WRITES", "").lower() == "true"
+    log_level = os.environ.get("HATCHET_LOG_LEVEL", "INFO").upper()
+
+    logging.basicConfig(
+        stream=sys.stderr,
+        level=log_level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
+    )
+
+    tenant_id = get_tenant_id(token, env_tenant)
+    auth_ctx = {"token": token, "tenant_id": tenant_id}
+
+    pkg_root = Path(__file__).resolve().parent
+    spec_dict = load_spec(str(pkg_root / "hatchet-openapi.yaml"))
+    operations = index_operations(spec_dict)
+
+    with open(pkg_root / "mcp-tools.yaml", encoding="utf-8") as fh:
+        curation = yaml.safe_load(fh)["tools"]
+
+    http_client = httpx.AsyncClient(base_url=api_url, timeout=30.0)
+    mcp = build_server(
+        operations=operations,
+        curation=curation,
+        auth_ctx=auth_ctx,
+        http_client=http_client,
+        allow_writes=allow_writes,
+    )
+
+    _log.info(
+        "hatchet-mcp ready · tenant=%s · api=%s · writes=%s",
+        tenant_id,
+        api_url,
+        "on" if allow_writes else "off",
+    )
+
+    asyncio.run(_serve(mcp, http_client))
+
+
+async def _serve(mcp: FastMCP, http_client: httpx.AsyncClient) -> None:
+    """Run the MCP stdio loop, then close the HTTP client cleanly."""
+    try:
+        await mcp.run_async()
+    finally:
+        await http_client.aclose()
