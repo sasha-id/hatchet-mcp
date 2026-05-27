@@ -1,0 +1,104 @@
+# Hand-curated allowlist of Hatchet OpenAPI operations exposed as MCP tools.
+# Each entry must reference an operationId present in hatchet_mcp/hatchet-openapi.yaml
+# (drift validated at startup and in test_spec_drift.py).
+# Lives inside the hatchet_mcp/ package so it ships with the wheel.
+#
+# Hatchet's operationIds use kebab-case-with-colons (e.g. `workflow:list`).
+# Quote them in YAML to keep the colon from being parsed as a key/value separator.
+# Path params with hyphens (e.g. `{v1-workflow-run}`) are sanitized to underscores
+# in the LLM-facing input schema (e.g. `v1_workflow_run`); see schema.py / handler.py.
+
+tools:
+  - operationId: "workflow:list"
+    mcp_name: list_workflows
+    description: |
+      List all workflows registered for the current tenant. Use this when
+      the user asks what workflows are available, or to discover the name
+      to use for triggering.
+    derived_params:
+      tenant: ${AUTH_TENANT_ID}
+    response_list_at: rows
+    response_fields: [metadata.id, name, description]
+
+  - operationId: "v1-workflow-run:list"
+    mcp_name: list_runs
+    description: |
+      List recent workflow runs. Use this to answer questions about recent
+      activity, failures, or to find a run ID for further inspection. The
+      `since` arg is required (ISO 8601 datetime); supply a value within the
+      last day or two for recent activity unless the user asks for a wider
+      window. `only_tasks=false` (default) includes DAG-style multi-step
+      workflows in addition to single tasks.
+    derived_params:
+      tenant: ${AUTH_TENANT_ID}
+    defaults:
+      limit: 20
+      only_tasks: false
+    response_list_at: rows
+    response_fields: [metadata.id, status, displayName, startedAt, finishedAt, workflowVersionId]
+
+  - operationId: "v1-workflow-run:get"
+    mcp_name: get_run
+    description: |
+      Get full details of a specific workflow run by its external ID, including
+      all tasks, their statuses, inputs, and outputs. Pass the run ID as the
+      `v1_workflow_run` argument.
+
+  - operationId: "v1-log-line:list"
+    mcp_name: get_task_logs
+    description: |
+      Get application-level log output (print statements, logger calls) for
+      a single task in a workflow run. Use this to diagnose why a task failed.
+      Pass the task external ID as the `task` argument.
+    response_list_at: rows
+    response_fields: [createdAt, message, level, taskExternalId]
+
+  - operationId: "v1-task-event:list"
+    mcp_name: get_task_events
+    description: |
+      Get the lifecycle event log for a single task in a workflow run
+      (queued, started, finished, failed events with timestamps). Use this
+      to understand the sequence of what happened. Pass the task external
+      ID as the `task` argument.
+    response_list_at: rows
+    response_fields: [timestamp, eventType, message, errorMessage]
+
+  - operationId: "worker:list"
+    mcp_name: list_workers
+    description: |
+      List all workers connected to the current tenant. Use this to check
+      if any workers are unhealthy or missing.
+    derived_params:
+      tenant: ${AUTH_TENANT_ID}
+    response_list_at: rows
+    response_fields: [metadata.id, name, status, lastHeartbeatAt]
+
+  # === WRITES (registered only when HATCHET_MCP_ALLOW_WRITES=true) ===
+
+  - operationId: "v1-workflow-run:create"
+    mcp_name: trigger_workflow
+    description: |
+      Trigger a new run of a registered workflow with the given input. Returns
+      the new run details. Does not wait for completion — use get_run to poll
+      for results. `workflowName` and `input` are required.
+    requires_write: true
+    derived_params:
+      tenant: ${AUTH_TENANT_ID}
+
+  - operationId: "v1-task:cancel"
+    mcp_name: cancel_run
+    description: |
+      Cancel running or queued tasks by external ID. Pass `externalIds` as a
+      list containing the run or task ID(s) to cancel.
+    requires_write: true
+    derived_params:
+      tenant: ${AUTH_TENANT_ID}
+
+  - operationId: "v1-task:replay"
+    mcp_name: replay_run
+    description: |
+      Replay previously failed or cancelled tasks with the same input. Pass
+      `externalIds` as a list containing the run or task ID(s) to replay.
+    requires_write: true
+    derived_params:
+      tenant: ${AUTH_TENANT_ID}
