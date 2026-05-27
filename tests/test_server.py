@@ -1,8 +1,13 @@
+import io
+from contextlib import redirect_stdout
+
 import httpx
 import jwt
 import pytest
+import respx
 
 from hatchet_mcp import server
+from hatchet_mcp.handler import call_operation
 
 
 async def _registered_tool_names(mcp) -> set[str]:
@@ -205,3 +210,34 @@ def test_main_exits_when_token_missing(monkeypatch, capsys):
     assert ei.value.code == 2
     err = capsys.readouterr().err
     assert "HATCHET_API_TOKEN" in err
+
+
+async def test_stdout_stays_empty_during_build_and_handler_call(
+    operations_index, synthetic_curation, auth_ctx
+):
+    """The MCP protocol owns stdout. Nothing else may write to it.
+
+    This test captures stdout during build_server + a tool invocation and
+    asserts it is empty. If anything we import sneaks a print()/sys.stdout.write,
+    this test breaks before users hit a corrupted JSON-RPC stream in prod.
+    """
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        async with httpx.AsyncClient(base_url="https://hatchet.test") as http:
+            mcp = server.build_server(
+                operations=operations_index,
+                curation=synthetic_curation,
+                auth_ctx=auth_ctx,
+                http_client=http,
+                allow_writes=True,
+            )
+            assert mcp is not None
+            op_meta = operations_index["thingList"]
+            with respx.mock(base_url="https://hatchet.test") as r:
+                r.get("/api/v1/things").respond(200, json={"ok": True})
+                await call_operation(op_meta, {}, {}, http, auth_ctx)
+
+    assert buf.getvalue() == "", (
+        f"Something wrote to stdout during build/call: {buf.getvalue()!r}. "
+        "Anything on stdout corrupts the MCP JSON-RPC protocol."
+    )
